@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import math
+import os
 import secrets
 import tempfile
 import threading
@@ -1636,3 +1637,991 @@ class TestPostPushRemediationSuite:
             f"Signature must be explicitly versioned as 'v1:', got {sig[:10]}"
         )
         assert len(sig) == 3 + 64, "Signature format must be v1:<64-char sha256 hex>"
+
+    # ==========================================================================
+    # DEFECT SEC-01: APPROVAL POLICY BYPASS ADVERSARIAL TESTS (A - J)
+    # ==========================================================================
+
+    def test_sec01_a_critical_auto_approve_requires_approval(self):
+        """A: CRITICAL risk + auto_approve=True -> requires user confirmation."""
+        reg = ToolRegistry()
+        mock_tool = DynamicMockTool(
+            "crit_tool_a",
+            PermissionCategory.DESTRUCTIVE,
+            requires_approval=True,
+            risk_level=ProposalRiskLevel.CRITICAL,
+        )
+        reg.register(mock_tool)
+        executor = _build_test_executor(reg)
+        step = PlanStep(
+            step_id="s1",
+            step_type=StepType.TOOL_CALL,
+            tool_name="crit_tool_a",
+            parameters={"k": "v"},
+        )
+        ctx = ExecutionContext(auto_approve=True)
+        outcome = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome == "waiting_for_approval"
+        assert not mock_tool.executed
+
+    def test_sec01_b_critical_autonomous_mode_requires_approval(self):
+        """B: CRITICAL risk + autonomous mode -> requires user confirmation."""
+        reg = ToolRegistry()
+        mock_tool = DynamicMockTool(
+            "crit_tool_b",
+            PermissionCategory.DESTRUCTIVE,
+            requires_approval=True,
+            risk_level=ProposalRiskLevel.CRITICAL,
+        )
+        reg.register(mock_tool)
+        executor = _build_test_executor(reg)
+        executor.settings.agent_mode = "autonomous"
+        step = PlanStep(
+            step_id="s1",
+            step_type=StepType.TOOL_CALL,
+            tool_name="crit_tool_b",
+            parameters={"k": "v"},
+        )
+        ctx = ExecutionContext(agent_mode="autonomous")
+        outcome = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome == "waiting_for_approval"
+        assert not mock_tool.executed
+
+    def test_sec01_c_high_risk_autonomous_mode_requires_approval(self):
+        """C: HIGH risk + autonomous mode -> requires user confirmation."""
+        reg = ToolRegistry()
+        mock_tool = DynamicMockTool(
+            "high_tool_c",
+            PermissionCategory.DESTRUCTIVE,
+            requires_approval=True,
+            risk_level=ProposalRiskLevel.HIGH,
+        )
+        reg.register(mock_tool)
+        executor = _build_test_executor(reg)
+        executor.settings.agent_mode = "autonomous"
+        step = PlanStep(
+            step_id="s1",
+            step_type=StepType.TOOL_CALL,
+            tool_name="high_tool_c",
+            parameters={"k": "v"},
+        )
+        ctx = ExecutionContext(agent_mode="autonomous")
+        outcome = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome == "waiting_for_approval"
+        assert not mock_tool.executed
+
+    def test_sec01_d_low_risk_tool_requires_approval_autonomous_mode_requires_approval(self):
+        """D: LOW risk tool declaring requires_approval=True + autonomous mode -> requires confirmation."""
+        reg = ToolRegistry()
+        mock_tool = DynamicMockTool(
+            "req_tool_d",
+            PermissionCategory.READ_ONLY,
+            requires_approval=True,
+            risk_level=ProposalRiskLevel.LOW,
+        )
+        reg.register(mock_tool)
+        executor = _build_test_executor(reg)
+        executor.settings.agent_mode = "autonomous"
+        step = PlanStep(
+            step_id="s1",
+            step_type=StepType.TOOL_CALL,
+            tool_name="req_tool_d",
+            parameters={"k": "v"},
+        )
+        ctx = ExecutionContext(agent_mode="autonomous")
+        outcome = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome == "waiting_for_approval"
+        assert not mock_tool.executed
+
+    def test_sec01_e_low_risk_tool_requires_approval_auto_approve_requires_approval(self):
+        """E: LOW risk tool declaring requires_approval=True + auto_approve=True -> requires confirmation."""
+        reg = ToolRegistry()
+        mock_tool = DynamicMockTool(
+            "req_tool_e",
+            PermissionCategory.READ_ONLY,
+            requires_approval=True,
+            risk_level=ProposalRiskLevel.LOW,
+        )
+        reg.register(mock_tool)
+        executor = _build_test_executor(reg)
+        step = PlanStep(
+            step_id="s1",
+            step_type=StepType.TOOL_CALL,
+            tool_name="req_tool_e",
+            parameters={"k": "v"},
+        )
+        ctx = ExecutionContext(auto_approve=True)
+        outcome = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome == "waiting_for_approval"
+        assert not mock_tool.executed
+
+    def test_sec01_f_decision_gateway_requires_approval_autonomous_mode_requires_approval(self):
+        """F: Decision Gateway req_approval=True + autonomous mode -> requires confirmation."""
+        reg = ToolRegistry()
+        mock_tool = DynamicMockTool(
+            "gate_tool_f",
+            PermissionCategory.READ_ONLY,
+            requires_approval=False,
+            risk_level=ProposalRiskLevel.LOW,
+        )
+        reg.register(mock_tool)
+        executor = _build_test_executor(reg)
+        executor.settings.agent_mode = "autonomous"
+
+        executor.decision_engine.evaluate_tool_execution = MagicMock(
+            return_value=(
+                True,
+                ProposalRiskLevel.LOW,
+                True,
+                "Policy rule mandates confirmation",
+            )
+        )
+        step = PlanStep(
+            step_id="s1",
+            step_type=StepType.TOOL_CALL,
+            tool_name="gate_tool_f",
+            parameters={"k": "v"},
+        )
+        ctx = ExecutionContext(agent_mode="autonomous")
+        outcome = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome == "waiting_for_approval"
+        assert not mock_tool.executed
+
+    def test_sec01_g_browser_payment_submission_auto_approve_requires_approval(self):
+        """G: Browser submission / sensitive action + auto_approve=True -> requires confirmation."""
+        reg = ToolRegistry()
+        mock_tool = DynamicMockTool(
+            "browser_click_element",
+            PermissionCategory.READ_ONLY,
+            requires_approval=False,
+            risk_level=ProposalRiskLevel.LOW,
+        )
+        reg.register(mock_tool)
+        executor = _build_test_executor(reg)
+        step = PlanStep(
+            step_id="s1",
+            step_type=StepType.TOOL_CALL,
+            tool_name="browser_click_element",
+            parameters={"selector": "#pay-now", "_browser_sensitive": True},
+        )
+        ctx = ExecutionContext(auto_approve=True, agent_mode="autonomous")
+        outcome = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome == "waiting_for_approval"
+        assert not mock_tool.executed
+
+    def test_sec01_h_low_risk_eligible_autonomous_executes_automatically(self):
+        """H: LOW risk + no explicit approval requirement + eligible autonomous mode -> automatic execution."""
+        reg = ToolRegistry()
+        mock_tool = DynamicMockTool(
+            "safe_auto_tool_h",
+            PermissionCategory.READ_ONLY,
+            requires_approval=False,
+            risk_level=ProposalRiskLevel.LOW,
+        )
+        reg.register(mock_tool)
+        reg.permission_manager.grant_category(PermissionCategory.READ_ONLY)
+        executor = _build_test_executor(reg)
+        executor.settings.agent_mode = "autonomous"
+        step = PlanStep(
+            step_id="s1",
+            step_type=StepType.TOOL_CALL,
+            tool_name="safe_auto_tool_h",
+            parameters={"k": "v"},
+        )
+        plan = Plan(goal="test", steps=[step])
+        ctx = ExecutionContext(agent_mode="autonomous")
+
+        outcome = executor.execute_plan(plan, ctx, wait_for_approval=False)
+        assert outcome.status == "completed"
+        assert mock_tool.executed
+
+    def test_sec01_i_strict_and_balanced_modes_preserve_intended_behavior(self):
+        """I: Strict and balanced modes require confirmation for non-auto-approved operations."""
+        reg = ToolRegistry()
+        mock_tool = DynamicMockTool(
+            "balanced_tool_i",
+            PermissionCategory.READ_ONLY,
+            requires_approval=False,
+            risk_level=ProposalRiskLevel.LOW,
+        )
+        reg.register(mock_tool)
+        executor = _build_test_executor(reg)
+        executor.settings.agent_auto_approve_low_risk = False
+
+        step = PlanStep(
+            step_id="s1",
+            step_type=StepType.TOOL_CALL,
+            tool_name="balanced_tool_i",
+            parameters={"k": "v"},
+        )
+        ctx = ExecutionContext(agent_mode="balanced", auto_approve=False)
+        outcome = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome == "waiting_for_approval"
+        assert not mock_tool.executed
+
+    def test_sec01_j_aggressive_alias_never_bypasses_mandatory_approval(self):
+        """J: Aggressive autonomy alias maps to autonomous mode and respects CRITICAL/HIGH approval requirements."""
+        reg = ToolRegistry()
+        mock_tool = DynamicMockTool(
+            "crit_tool_j",
+            PermissionCategory.DESTRUCTIVE,
+            requires_approval=True,
+            risk_level=ProposalRiskLevel.CRITICAL,
+        )
+        reg.register(mock_tool)
+        executor = _build_test_executor(reg)
+        step = PlanStep(
+            step_id="s1",
+            step_type=StepType.TOOL_CALL,
+            tool_name="crit_tool_j",
+            parameters={"k": "v"},
+        )
+        ctx = ExecutionContext(agent_mode="aggressive", auto_approve=True)
+        outcome = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome == "waiting_for_approval"
+        assert not mock_tool.executed
+
+    # ==========================================================================
+    # DEFECT SEC-02: WINDOWS ACL VERIFICATION MANDATORY TESTS (A - J)
+    # ==========================================================================
+
+    def test_sec02_a_known_unauthorized_principal_rejected(self, monkeypatch, tmp_path):
+        """A: Known unauthorized principal (e.g. Everyone) in ACL is rejected."""
+        from core.tool_proposal import _verify_file_permissions
+
+        f = tmp_path / "key.dat"
+        f.write_bytes(secrets.token_bytes(32))
+
+        fake_icacls = f"{f} Everyone:(R)\n     BUILTIN\\Administrators:(F)\nSuccessfully processed 1 files; Failed processing 0 files"
+
+        class MockProcess:
+            returncode = 0
+            stdout = fake_icacls
+            stderr = ""
+
+        monkeypatch.setattr("subprocess.run", lambda *a, **kw: MockProcess())
+        assert _verify_file_permissions(f) is False
+
+    def test_sec02_b_unknown_unresolvable_principal_rejected(self, monkeypatch, tmp_path):
+        """B: Unknown/unresolvable principal SID in ACL is rejected."""
+        from core.tool_proposal import _verify_file_permissions
+
+        f = tmp_path / "key.dat"
+        f.write_bytes(secrets.token_bytes(32))
+
+        fake_icacls = f"{f} S-1-5-21-9999999-9999999-9999999-9999:(F)\nSuccessfully processed 1 files; Failed processing 0 files"
+
+        class MockProcess:
+            returncode = 0
+            stdout = fake_icacls
+            stderr = ""
+
+        class MockWhoami:
+            returncode = 0
+            stdout = "USER INFORMATION\n----------------\nUser Name SID\n=================== ==============================================\nTESTUSER S-1-5-21-1111111-1111111-1111111-1000\n"
+            stderr = ""
+
+        def fake_run(cmd, *a, **kw):
+            if any("whoami" in str(c).lower() for c in cmd):
+                return MockWhoami()
+            return MockProcess()
+
+        monkeypatch.setattr("subprocess.run", fake_run)
+        assert _verify_file_permissions(f) is False
+
+    def test_sec02_c_unauthorized_principal_write_delete_rejected(self, monkeypatch, tmp_path):
+        """C: Non-allowlisted principal with write or delete permission is rejected."""
+        from core.tool_proposal import _verify_file_permissions
+
+        f = tmp_path / "key.dat"
+        f.write_bytes(secrets.token_bytes(32))
+
+        fake_icacls = f"{f} Guest:(W)\n     NT AUTHORITY\\SYSTEM:(F)\nSuccessfully processed 1 files; Failed processing 0 files"
+
+        class MockProcess:
+            returncode = 0
+            stdout = fake_icacls
+            stderr = ""
+
+        monkeypatch.setattr("subprocess.run", lambda *a, **kw: MockProcess())
+        assert _verify_file_permissions(f) is False
+
+    def test_sec02_d_unexpected_inherited_permissions_rejected(self, monkeypatch, tmp_path):
+        """D: Unexpected inherited permissions (ACE containing (I)) are rejected."""
+        from core.tool_proposal import _verify_file_permissions
+
+        f = tmp_path / "key.dat"
+        f.write_bytes(secrets.token_bytes(32))
+
+        fake_icacls = f"{f} BUILTIN\\Administrators:(I)(F)\nSuccessfully processed 1 files; Failed processing 0 files"
+
+        class MockProcess:
+            returncode = 0
+            stdout = fake_icacls
+            stderr = ""
+
+        monkeypatch.setattr("subprocess.run", lambda *a, **kw: MockProcess())
+        assert _verify_file_permissions(f) is False
+
+    def test_sec02_e_command_failure_fails_closed(self, monkeypatch, tmp_path):
+        """E: Non-zero exit code or timeout fails closed (returns False)."""
+        from core.tool_proposal import _verify_file_permissions
+
+        f = tmp_path / "key.dat"
+        f.write_bytes(secrets.token_bytes(32))
+
+        class MockProcess:
+            returncode = 1
+            stdout = ""
+            stderr = "Access is denied."
+
+        monkeypatch.setattr("subprocess.run", lambda *a, **kw: MockProcess())
+        assert _verify_file_permissions(f) is False
+
+    def test_sec02_f_parsing_failure_fails_closed(self, monkeypatch, tmp_path):
+        """F: Malformed or unparseable output fails closed (returns False)."""
+        from core.tool_proposal import _verify_file_permissions
+
+        f = tmp_path / "key.dat"
+        f.write_bytes(secrets.token_bytes(32))
+
+        class MockProcess:
+            returncode = 0
+            stdout = "MALFORMED_OUTPUT_WITHOUT_STANDARD_PATTERNS"
+            stderr = ""
+
+        monkeypatch.setattr("subprocess.run", lambda *a, **kw: MockProcess())
+        assert _verify_file_permissions(f) is False
+
+    def test_sec02_g_secure_allowlisted_acl_accepted(self, monkeypatch, tmp_path):
+        """G: Secure allowlisted ACL is accepted."""
+        from core.tool_proposal import _verify_file_permissions
+
+        f = tmp_path / "key.dat"
+        f.write_bytes(secrets.token_bytes(32))
+
+        u = os.environ.get("USERNAME", "ARAD").upper()
+        fake_icacls = f"{f} BUILTIN\\Administrators:(F)\n     NT AUTHORITY\\SYSTEM:(F)\n     {u}:(F)\nSuccessfully processed 1 files; Failed processing 0 files"
+
+        class MockProcess:
+            returncode = 0
+            stdout = fake_icacls
+            stderr = ""
+
+        monkeypatch.setattr("subprocess.run", lambda *a, **kw: MockProcess())
+        assert _verify_file_permissions(f) is True
+
+    def test_sec02_h_insecure_key_file_failed_remediation_refuses_loading(
+        self, monkeypatch, tmp_path
+    ):
+        """H: Existing key with insecure ACL and failed remediation refuses loading."""
+        key_file = tmp_path / ".insecure_test_key"
+        key_file.write_bytes(secrets.token_bytes(32))
+        monkeypatch.setenv("JARVIS_PROPOSAL_KEY_FILE", str(key_file))
+        reset_proposal_signing_key()
+
+        monkeypatch.setattr("core.tool_proposal._verify_file_permissions", lambda p: False)
+        monkeypatch.setattr("core.tool_proposal._restrict_file_permissions", lambda p: False)
+
+        with pytest.raises(PermissionError, match="insecure ACL permissions"):
+            get_proposal_signing_key()
+
+    def test_sec02_i_secure_key_preserved_without_rotation(self, monkeypatch, tmp_path):
+        """I: Existing key with verified secure ACL is loaded and strictly preserved."""
+        original_bytes = secrets.token_bytes(32)
+        key_file = tmp_path / ".secure_test_key"
+        key_file.write_bytes(original_bytes)
+        monkeypatch.setenv("JARVIS_PROPOSAL_KEY_FILE", str(key_file))
+        reset_proposal_signing_key()
+
+        monkeypatch.setattr("core.tool_proposal._verify_file_permissions", lambda p: True)
+        loaded = get_proposal_signing_key()
+        assert loaded == original_bytes
+        assert key_file.read_bytes() == original_bytes
+
+    def test_sec02_j_temporary_isolated_test_keys_only(self, tmp_path):
+        """J: Real production key file data/.proposal_key is never opened or mutated in test."""
+        prod_key_path = Path("data/.proposal_key")
+        if prod_key_path.exists():
+            stat_before = prod_key_path.stat().st_mtime
+            # Test key generation in isolated temp path
+            test_key_file = tmp_path / "isolated.key"
+            test_bytes = secrets.token_bytes(32)
+            test_key_file.write_bytes(test_bytes)
+            assert test_key_file.read_bytes() == test_bytes
+            assert prod_key_path.stat().st_mtime == stat_before, (
+                "Production key file must never be touched by tests"
+            )
+
+    # ==========================================================================
+    # DEFECT SEC-03: STRICT PROPOSAL STATE MACHINE MANDATORY TESTS (1 - 12)
+    # ==========================================================================
+
+    def test_sec03_proposed_to_executed_rejected(self):
+        """1: PROPOSED -> EXECUTED is strictly rejected."""
+        p = ToolProposal(tool_name="tool_s3")
+        assert p.status == ProposalStatus.PROPOSED
+        with pytest.raises(ValueError, match="Cannot mark executed from non-executing status"):
+            p.mark_executed("res")
+
+    def test_sec03_approved_to_executed_without_consumption_rejected(self):
+        """2: APPROVED -> EXECUTED without consumption is strictly rejected."""
+        p = ToolProposal(tool_name="tool_s3")
+        p.approve()
+        assert p.status == ProposalStatus.APPROVED
+        with pytest.raises(ValueError, match="Cannot mark executed from non-executing status"):
+            p.mark_executed("res")
+
+    def test_sec03_proposed_to_executing_rejected(self):
+        """3: PROPOSED -> EXECUTING via consume_for_execution is rejected (must be APPROVED)."""
+        p = ToolProposal(tool_name="tool_s3")
+        assert p.status == ProposalStatus.PROPOSED
+        assert p.consume_for_execution() is False
+        assert p.status == ProposalStatus.PROPOSED
+
+    def test_sec03_approved_to_executing_through_consume_succeeds_once(self):
+        """4: APPROVED -> EXECUTING through consume_for_execution succeeds exactly once."""
+        p = ToolProposal(tool_name="tool_s3")
+        p.approve()
+        assert p.consume_for_execution() is True
+        assert p.status == ProposalStatus.EXECUTING
+        # Second call fails
+        assert p.consume_for_execution() is False
+
+    def test_sec03_executing_to_executed_succeeds(self):
+        """5: EXECUTING -> EXECUTED succeeds."""
+        p = ToolProposal(tool_name="tool_s3")
+        p.approve()
+        p.consume_for_execution()
+        p.mark_executed("final_result")
+        assert p.status == ProposalStatus.EXECUTED
+        assert p.result == "final_result"
+
+    def test_sec03_executed_to_failed_rejected(self):
+        """6: EXECUTED cannot transition to FAILED."""
+        p = ToolProposal(tool_name="tool_s3")
+        p.approve()
+        p.consume_for_execution()
+        p.mark_executed("done")
+        with pytest.raises(ValueError, match="already executed"):
+            p.mark_failed("error")
+
+    def test_sec03_executed_to_rejected_rejected(self):
+        """7: EXECUTED cannot transition to REJECTED."""
+        p = ToolProposal(tool_name="tool_s3")
+        p.approve()
+        p.consume_for_execution()
+        p.mark_executed("done")
+        with pytest.raises(ValueError, match="terminal status"):
+            p.reject("reject")
+
+    def test_sec03_executed_to_cancelled_rejected(self):
+        """8: EXECUTED cannot transition to CANCELLED."""
+        p = ToolProposal(tool_name="tool_s3")
+        p.approve()
+        p.consume_for_execution()
+        p.mark_executed("done")
+        with pytest.raises(ValueError, match="terminal status"):
+            p.cancel("cancel")
+
+    def test_sec03_terminal_states_cannot_be_revived(self):
+        """9: All terminal states cannot transition to any other state."""
+        # REJECTED
+        p1 = ToolProposal(tool_name="tool_s3")
+        p1.reject("no")
+        with pytest.raises(ValueError, match="already rejected"):
+            p1.approve()
+
+        # CANCELLED
+        p2 = ToolProposal(tool_name="tool_s3")
+        p2.cancel("user cancel")
+        with pytest.raises(ValueError, match="cancelled"):
+            p2.approve()
+
+        # EXPIRED
+        p3 = ToolProposal(tool_name="tool_s3")
+        p3.expire("timeout")
+        with pytest.raises(ValueError, match="expired"):
+            p3.approve()
+
+    def test_sec03_concurrent_consumption_single_winner(self):
+        """10: Concurrent calls to consume_for_execution result in exactly one winner."""
+        import concurrent.futures
+
+        p = ToolProposal(tool_name="concurrent_tool")
+        p.approve()
+
+        results = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futures = [ex.submit(p.consume_for_execution) for _ in range(8)]
+            results = [f.result() for f in futures]
+
+        assert results.count(True) == 1
+        assert results.count(False) == 7
+        assert p.status == ProposalStatus.EXECUTING
+
+    def test_sec03_replay_attempts_fail(self):
+        """11: Replay attempts on an executed proposal fail to consume."""
+        p = ToolProposal(tool_name="replay_tool")
+        p.approve()
+        assert p.consume_for_execution() is True
+        p.mark_executed("ok")
+        # Attempt to consume again
+        assert p.consume_for_execution() is False
+        assert p.status == ProposalStatus.EXECUTED
+
+    def test_sec03_failure_handling_from_executing_correct(self):
+        """12: Exceptions during execution transition state to FAILED correctly."""
+        p = ToolProposal(tool_name="fail_tool")
+        p.approve()
+        assert p.consume_for_execution() is True
+        p.mark_failed("Network timeout")
+        assert p.status == ProposalStatus.FAILED
+        assert p.error == "Network timeout"
+        # Cannot execute failed proposal
+        with pytest.raises(ValueError, match="Cannot mark executed"):
+            p.mark_executed("late ok")
+
+    # ==========================================================================
+    # DEFECT SEC-04: DETERMINISTIC PLANNER DEPENDENCY RESOLUTION TESTS (A - L)
+    # ==========================================================================
+
+    def test_sec04_a_step3_depends_on_step1_skipping_independent_step2(self):
+        """A: Step 3 explicitly depends on step 1; step 2 is independent."""
+        planner = AgentPlanner(provider_manager=None)
+        ctx = ExecutionContext()
+        reasoning_steps = [
+            {"step": 1, "description": "Step 1 fetch data"},
+            {"step": 2, "description": "Step 2 parallel work"},
+            {"step": 3, "description": "Step 3 process data", "prerequisites": [1]},
+        ]
+        plan = planner.build_plan_from_reasoning("Test DAG", reasoning_steps, ctx)
+        assert len(plan.steps) >= 3
+        s1, s2, s3 = plan.steps[0], plan.steps[1], plan.steps[2]
+        assert s1.step_id in s3.dependencies
+        assert s2.step_id not in s3.dependencies
+
+    def test_sec04_b_multiple_prerequisites(self):
+        """B: Step 3 depends on both Step 1 and Step 2."""
+        planner = AgentPlanner(provider_manager=None)
+        ctx = ExecutionContext()
+        reasoning_steps = [
+            {"step": 1, "description": "Step 1"},
+            {"step": 2, "description": "Step 2"},
+            {"step": 3, "description": "Step 3 merge", "prerequisites": [1, 2]},
+        ]
+        plan = planner.build_plan_from_reasoning("Multiple prereqs", reasoning_steps, ctx)
+        s1, s2, s3 = plan.steps[0], plan.steps[1], plan.steps[2]
+        assert s1.step_id in s3.dependencies
+        assert s2.step_id in s3.dependencies
+
+    def test_sec04_c_explicit_string_ids_resolve_correctly(self):
+        """C: Explicit string IDs ('step_1', 'step_2') resolve identically to integer references."""
+        planner = AgentPlanner(provider_manager=None)
+        ctx = ExecutionContext()
+        reasoning_steps = [
+            {"step_id": "step_1", "description": "Step 1"},
+            {"step_id": "step_2", "description": "Step 2", "prerequisites": ["step_1"]},
+        ]
+        plan = planner.build_plan_from_reasoning("String IDs", reasoning_steps, ctx)
+        assert plan.steps[0].step_id in plan.steps[1].dependencies
+
+    def test_sec04_d_integer_and_string_collision_rejected(self):
+        """D: Canonical collision (e.g. 1 and '1' or 'step_1' and '1') raises PlanValidationError."""
+        planner = AgentPlanner(provider_manager=None)
+        ctx = ExecutionContext()
+        reasoning_steps = [
+            {"step_id": 1, "description": "Step 1 as int"},
+            {"step_id": "1", "description": "Step 1 as str"},
+        ]
+        with pytest.raises(PlanValidationError, match="Duplicate step identifier collision"):
+            planner.build_plan_from_reasoning("Collision plan", reasoning_steps, ctx)
+
+    def test_sec04_e_unknown_numeric_prerequisite_rejected(self):
+        """E: Unknown numeric prerequisite -> rejected with PlanValidationError."""
+        planner = AgentPlanner(provider_manager=None)
+        ctx = ExecutionContext()
+        reasoning_steps = [
+            {"step": 1, "description": "Step 1"},
+            {"step": 2, "description": "Step 2", "prerequisites": [999]},
+        ]
+        with pytest.raises(PlanValidationError, match="Unknown numeric prerequisite reference"):
+            planner.build_plan_from_reasoning("Unknown num prereq", reasoning_steps, ctx)
+
+    def test_sec04_f_unknown_textual_prerequisite_rejected_no_fallback(self):
+        """F: Unknown textual prerequisite -> rejected with PlanValidationError, NOT linked to previous step."""
+        planner = AgentPlanner(provider_manager=None)
+        ctx = ExecutionContext()
+        reasoning_steps = [
+            {"step": 1, "description": "Initialize database"},
+            {
+                "step": 2,
+                "description": "Run computation",
+                "prerequisites": ["completely_unknown_condition_xyz"],
+            },
+        ]
+        with pytest.raises(PlanValidationError, match="Unknown textual prerequisite reference"):
+            planner.build_plan_from_reasoning("Unknown text prereq", reasoning_steps, ctx)
+
+    def test_sec04_g_ambiguous_natural_language_prerequisite_rejected(self):
+        """G: Ambiguous natural-language prerequisite matching multiple earlier steps is rejected."""
+        planner = AgentPlanner(provider_manager=None)
+        ctx = ExecutionContext()
+        reasoning_steps = [
+            {"step": 1, "description": "Inspect config file", "action": "inspect_file"},
+            {"step": 2, "description": "Inspect log file", "action": "inspect_file"},
+            {
+                "step": 3,
+                "description": "Process inspections",
+                "prerequisites": ["inspect_file"],
+            },
+        ]
+        with pytest.raises(
+            PlanValidationError,
+            match="Ambiguous natural-language prerequisite reference",
+        ):
+            planner.build_plan_from_reasoning("Ambiguous prereq", reasoning_steps, ctx)
+
+    def test_sec04_h_self_dependency_rejected(self):
+        """H: Self-dependency (Step 1 depending on Step 1) raises PlanValidationError."""
+        planner = AgentPlanner(provider_manager=None)
+        ctx = ExecutionContext()
+        reasoning_steps = [
+            {"step": 1, "description": "Self loop", "prerequisites": [1]},
+        ]
+        with pytest.raises(PlanValidationError, match="cannot declare itself as a prerequisite"):
+            planner.build_plan_from_reasoning("Self dep", reasoning_steps, ctx)
+
+    def test_sec04_i_multi_step_cycle_rejected(self):
+        """I: Multi-step cycle (1 -> 2 -> 1) raises PlanValidationError."""
+        planner = AgentPlanner(provider_manager=None)
+        ctx = ExecutionContext()
+        reasoning_steps = [
+            {"step": 1, "description": "Step 1", "prerequisites": [2]},
+            {"step": 2, "description": "Step 2", "prerequisites": [1]},
+        ]
+        with pytest.raises(PlanValidationError):
+            planner.build_plan_from_reasoning("Cycle plan", reasoning_steps, ctx)
+
+    def test_sec04_j_dependency_execution_order_respected(self):
+        """J: Topological execution order respected (step executes only when prerequisites complete)."""
+        planner = AgentPlanner(provider_manager=None)
+        ctx = ExecutionContext()
+        reasoning_steps = [
+            {"step": 1, "description": "Step 1"},
+            {"step": 2, "description": "Step 2", "prerequisites": [1]},
+        ]
+        plan = planner.build_plan_from_reasoning("Order plan", reasoning_steps, ctx)
+        executable = plan.get_executable_steps()
+        assert len(executable) == 1
+        assert executable[0].step_id == plan.steps[0].step_id
+
+    def test_sec04_k_failed_prerequisite_prevents_dependent_execution(self):
+        """K: A failed prerequisite prevents dependent step execution."""
+        reg = ToolRegistry()
+        mock_tool = DynamicMockTool("dep_tool_k", PermissionCategory.READ_ONLY)
+        reg.register(mock_tool)
+        executor = _build_test_executor(reg)
+
+        s1 = PlanStep(
+            step_id="s1", description="Fail", step_type=StepType.THOUGHT, status=StepStatus.FAILED
+        )
+        s2 = PlanStep(
+            step_id="s2",
+            description="Tool",
+            step_type=StepType.TOOL_CALL,
+            tool_name="dep_tool_k",
+            dependencies=["s1"],
+        )
+        plan = Plan(goal="test", steps=[s1, s2])
+        ctx = ExecutionContext()
+
+        outcome = executor.execute_plan(plan, ctx)
+        assert outcome is not None
+        assert not mock_tool.executed
+
+    def test_sec04_l_existing_valid_phase_b1_reasoning_plans_continue_working(self):
+        """L: Existing valid Phase B.1 reasoning-plan formats continue to work without regression."""
+        planner = AgentPlanner(provider_manager=None)
+        ctx = ExecutionContext()
+        reasoning_steps = [
+            {
+                "step": 1,
+                "action": "inspect",
+                "description": "Inspect environment",
+                "tool_hint": None,
+            },
+            {
+                "step": 2,
+                "action": "synthesize",
+                "description": "Synthesize response",
+                "tool_hint": None,
+            },
+        ]
+        plan = planner.build_plan_from_reasoning("Standard valid plan", reasoning_steps, ctx)
+        assert len(plan.steps) >= 2
+        assert all(s.status == StepStatus.PENDING for s in plan.steps)
+
+
+class TestRealRuntimeForensicIntegrityAndFilesystemSecurity:
+    """Forensic-grade runtime integration tests validating real OS and filesystem security invariants."""
+
+    def test_real_windows_acl_on_disposable_file(self, tmp_path):
+        """SEC-02 (Category C): Real unmocked Windows ACL restriction and verification on disposable file."""
+        if os.name != "nt":
+            pytest.skip("Windows-specific ACL integration test")
+
+        import subprocess
+
+        from core.tool_proposal import _restrict_file_permissions, _verify_file_permissions
+
+        key_file = tmp_path / "disposable_key.dat"
+        key_file.write_bytes(secrets.token_bytes(32))
+
+        # 1. Apply real restriction using icacls
+        assert _restrict_file_permissions(key_file) is True
+        assert _verify_file_permissions(key_file) is True
+
+        # 2. Grant unauthorized principal Everyone using real icacls
+        cmd_grant = ["icacls", str(key_file.resolve()), "/grant", "Everyone:(R)"]
+        res_grant = subprocess.run(cmd_grant, capture_output=True, text=True, check=False)
+        assert res_grant.returncode == 0
+
+        # 3. Verification must strictly reject unauthorized principal
+        assert _verify_file_permissions(key_file) is False
+
+    def test_real_windows_acl_rejects_inherited_permissions(self, tmp_path):
+        """SEC-02 (Category C): Real unmocked Windows ACL strictly rejects inherited permissions (I)."""
+        if os.name != "nt":
+            pytest.skip("Windows-specific ACL integration test")
+
+        import subprocess
+
+        from core.tool_proposal import _restrict_file_permissions, _verify_file_permissions
+
+        key_file = tmp_path / "disposable_inherited.dat"
+        key_file.write_bytes(secrets.token_bytes(32))
+
+        # 1. Restrict
+        assert _restrict_file_permissions(key_file) is True
+        assert _verify_file_permissions(key_file) is True
+
+        # 2. Enable inheritance using real icacls
+        cmd_inherit = ["icacls", str(key_file.resolve()), "/inheritance:e"]
+        res_inherit = subprocess.run(cmd_inherit, capture_output=True, text=True, check=False)
+        assert res_inherit.returncode == 0
+
+        # 3. Verification must strictly fail closed on inherited permissions
+        assert _verify_file_permissions(key_file) is False
+
+    def test_fs01_path_traversal_strictly_blocked(self):
+        """FS-01: Path traversal with .. is strictly blocked."""
+        from tools.filesystem.path_security import get_path_security_service
+
+        security = get_path_security_service()
+        with pytest.raises(PermissionError):
+            security.validate_and_resolve_path(
+                "..\\..\\windows\\system32\\calc.exe", operation="write"
+            )
+
+    def test_fs01_alternate_data_stream_strictly_blocked(self):
+        """FS-01: Alternate Data Stream syntax (:$DATA) is strictly blocked."""
+        from tools.filesystem.path_security import get_path_security_service
+
+        security = get_path_security_service()
+        with pytest.raises(PermissionError, match="Alternate Data Stream"):
+            security.validate_and_resolve_path("test.txt:$DATA", operation="write")
+
+    def test_fs01_unc_network_share_strictly_blocked(self):
+        """FS-01: UNC network share paths are strictly blocked."""
+        from tools.filesystem.path_security import get_path_security_service
+
+        security = get_path_security_service()
+        with pytest.raises(PermissionError, match="Network shares and UNC paths are prohibited"):
+            security.validate_and_resolve_path(r"\\192.168.1.1\share\test.txt", operation="write")
+
+    def test_fs01_sensitive_credential_files_blocked(self, tmp_path):
+        """FS-01: Access to sensitive credential and secret files is strictly denied."""
+        from tools.filesystem.path_security import get_path_security_service
+
+        security = get_path_security_service()
+        security.add_directory(str(tmp_path.resolve()), display_name="TempAuth")
+        with pytest.raises(PermissionError, match="protected secret/credential"):
+            security.validate_and_resolve_path(str(tmp_path / ".env"), operation="write")
+        with pytest.raises(PermissionError, match="protected secret/credential"):
+            security.validate_and_resolve_path(str(tmp_path / "id_rsa"), operation="write")
+
+    def test_fs01_file_write_bounded_within_authorized_directory(self, tmp_path):
+        """FS-01: File writing is strictly bounded inside authorized directories."""
+        from tools.filesystem.file_tools import FileWriteTextInput, FileWriteTextTool
+        from tools.filesystem.path_security import get_path_security_service
+
+        security = get_path_security_service()
+        auth_dir = tmp_path / "authorized_folder"
+        auth_dir.mkdir(parents=True, exist_ok=True)
+        security.add_directory(str(auth_dir.resolve()), display_name="AuthorizedTest")
+
+        tool = FileWriteTextTool()
+        ctx = ExecutionContext()
+
+        # 1. Write inside authorized directory succeeds
+        target_valid = auth_dir / "valid.txt"
+        params_valid = FileWriteTextInput(file_path=str(target_valid), content="authorized content")
+        res_valid = tool.execute(params_valid, ctx)
+        assert res_valid.is_success is True
+        assert target_valid.read_text(encoding="utf-8") == "authorized content"
+
+        # 2. Write outside authorized directory is denied
+        unauth_target = tmp_path / "unauthorized.txt"
+        params_invalid = FileWriteTextInput(
+            file_path=str(unauth_target), content="forbidden content"
+        )
+        res_invalid = tool.execute(params_invalid, ctx)
+        assert res_invalid.is_success is False
+        assert not unauth_target.exists()
+
+    def test_sec01_side_effect_verification_blocked_operation_never_executes(self):
+        """SEC-01: Blocked operations cause ZERO external side effects and tool is never executed."""
+        side_effect_count = 0
+
+        class SideEffectCountingTool(BaseTool):
+            name = "side_effect_probe"
+            description = "Tool with side-effect tracking"
+            category = PermissionCategory.SYSTEM_OPERATION
+            input_schema = _GenericMockInput
+
+            def execute(self, params: BaseModel, context: ExecutionContext) -> ToolResult:
+                nonlocal side_effect_count
+                side_effect_count += 1
+                return ToolResult.success()
+
+            @classmethod
+            def get_definition(cls):
+                return ToolDefinition(
+                    name=cls.name,
+                    description=cls.description,
+                    category=cls.category,
+                    risk_level=ProposalRiskLevel.CRITICAL,
+                    requires_approval=True,
+                )
+
+        reg = ToolRegistry()
+        reg.register(SideEffectCountingTool())
+        executor = _build_test_executor(reg)
+
+        step = PlanStep(
+            step_id="step_critical",
+            description="Attempt critical operation",
+            step_type=StepType.TOOL_CALL,
+            tool_name="side_effect_probe",
+            parameters={"target": "danger"},
+        )
+        ctx = ExecutionContext(auto_approve=True, agent_mode="autonomous")
+
+        # Execute step with auto_approve=True and autonomous mode
+        outcome = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+
+        assert outcome == "waiting_for_approval"
+        assert side_effect_count == 0, "Tool.execute() must NEVER be called for blocked operations"
+
+    def test_sec05_parameter_tampering_across_execution_boundary_blocks_tool(self):
+        """SEC-05: Modifying parameters between approval and execution triggers verification failure and zero side effects."""
+        tool_invocations = 0
+
+        class ParameterProbeTool(BaseTool):
+            name = "param_probe"
+            description = "Tool tracking invocations"
+            category = PermissionCategory.SYSTEM_OPERATION
+            input_schema = _GenericMockInput
+
+            def execute(self, params: BaseModel, context: ExecutionContext) -> ToolResult:
+                nonlocal tool_invocations
+                tool_invocations += 1
+                return ToolResult.success()
+
+            @classmethod
+            def get_definition(cls):
+                return ToolDefinition(
+                    name=cls.name,
+                    description=cls.description,
+                    category=cls.category,
+                    risk_level=ProposalRiskLevel.HIGH,
+                    requires_approval=True,
+                )
+
+        reg = ToolRegistry()
+        reg.register(ParameterProbeTool())
+        executor = _build_test_executor(reg)
+
+        step = PlanStep(
+            step_id="step_probe",
+            description="Probe step",
+            step_type=StepType.TOOL_CALL,
+            tool_name="param_probe",
+            parameters={"action": "clean"},
+        )
+        ctx = ExecutionContext()
+
+        # Request approval
+        outcome = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome == "waiting_for_approval"
+        proposal = step._pending_proposal
+
+        # Tamper step parameters post-approval
+        proposal.approve()
+        step.parameters["action"] = "tampered"
+
+        # Resume execution
+        outcome_tampered = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome_tampered == "replan_needed"
+        assert tool_invocations == 0, "Tampered parameters must never reach tool.execute()"
+
+    def test_sec03_replay_attack_tool_never_invoked_twice(self):
+        """SEC-03: Replaying an already executed proposal never invokes tool a second time."""
+        execution_count = 0
+
+        class ReplayProbeTool(BaseTool):
+            name = "replay_probe"
+            description = "Replay probe"
+            category = PermissionCategory.SYSTEM_OPERATION
+            input_schema = _GenericMockInput
+
+            def execute(self, params: BaseModel, context: ExecutionContext) -> ToolResult:
+                nonlocal execution_count
+                execution_count += 1
+                return ToolResult.success({"result": "executed"})
+
+            @classmethod
+            def get_definition(cls):
+                return ToolDefinition(
+                    name=cls.name,
+                    description=cls.description,
+                    category=cls.category,
+                    risk_level=ProposalRiskLevel.LOW,
+                    requires_approval=False,
+                )
+
+        reg = ToolRegistry()
+        reg.register(ReplayProbeTool())
+        reg.permission_manager.grant_category(PermissionCategory.SYSTEM_OPERATION)
+        executor = _build_test_executor(reg)
+
+        step = PlanStep(
+            step_id="step_replay",
+            description="Replay step",
+            step_type=StepType.TOOL_CALL,
+            tool_name="replay_probe",
+            parameters={"val": 123},
+        )
+        ctx = ExecutionContext(auto_approve=False, agent_mode="autonomous")
+
+        # Initial execution
+        outcome1 = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome1 in (None, "success")
+        assert execution_count == 1
+        assert step.status == StepStatus.COMPLETED
+
+        # Attempt replay of completed step
+        outcome2 = executor._execute_plan_step(step, ctx, wait_for_approval=False)
+        assert outcome2 == "replan_needed"
+        assert execution_count == 1, "Tool must NEVER be invoked twice for replayed proposal"

@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import uuid
@@ -27,6 +28,57 @@ PROPOSAL_APPROVAL_TTL_SECONDS: float = 300.0  # Documented 300-second approval e
 _DEFAULT_KEY_FILE = Path("data/.proposal_key")
 _CACHED_SIGNING_KEY: bytes | None = None
 _KEY_LOCK = threading.Lock()
+
+
+def _get_trusted_principals() -> set[str]:
+    """Retrieve the set of explicitly allowlisted Windows security principals.
+
+    Allowed:
+    - Current process user (username and domain\\username)
+    - Current process user SID (from whoami /user)
+    - Local SYSTEM (NT AUTHORITY\\SYSTEM, SYSTEM, S-1-5-18, *S-1-5-18)
+    - Local Administrators (BUILTIN\\Administrators, Administrators, S-1-5-32-544, *S-1-5-32-544)
+    """
+    trusted = {
+        "NT AUTHORITY\\SYSTEM",
+        "SYSTEM",
+        "S-1-5-18",
+        "*S-1-5-18",
+        "BUILTIN\\ADMINISTRATORS",
+        "ADMINISTRATORS",
+        "S-1-5-32-544",
+        "*S-1-5-32-544",
+    }
+    username = os.environ.get("USERNAME", "").strip().upper()
+    user_domain = os.environ.get("USERDOMAIN", "").strip().upper()
+    if username:
+        trusted.add(username)
+    if user_domain:
+        trusted.add(user_domain)
+        trusted.add(f"{user_domain}\\")
+    if user_domain and username:
+        trusted.add(f"{user_domain}\\{username}")
+
+    if os.name == "nt":
+        try:
+            import subprocess
+
+            res = subprocess.run(["whoami", "/user"], capture_output=True, text=True, check=False)
+            if res.returncode == 0:
+                match = re.search(r"(S-1-5-[0-9-]+)", res.stdout)
+                if match:
+                    sid = match.group(1).upper()
+                    trusted.add(sid)
+                    trusted.add(f"*{sid}")
+                for line in res.stdout.splitlines():
+                    if "\\" in line and not line.startswith("="):
+                        parts = line.split()
+                        if parts:
+                            trusted.add(parts[0].upper())
+        except Exception as exc:
+            logger.debug(f"Could not resolve user SID via whoami: {exc}")
+
+    return trusted
 
 
 def _restrict_file_permissions(file_path: Path) -> bool:
@@ -60,9 +112,9 @@ def _restrict_file_permissions(file_path: Path) -> bool:
             "/grant:r",
             f"{user_spec}:(F)",
             "/grant:r",
-            "SYSTEM:(F)",
+            "*S-1-5-18:(F)",
             "/grant:r",
-            "Administrators:(F)",
+            "*S-1-5-32-544:(F)",
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
@@ -73,21 +125,30 @@ def _restrict_file_permissions(file_path: Path) -> bool:
 
         # Post-condition verification: inspect resulting Windows ACL directly
         return _verify_file_permissions(resolved)
-    return True
+    return _verify_file_permissions(resolved)
 
 
 def _verify_file_permissions(file_path: Path) -> bool:
-    """Verify that file ACL is restricted to authorized identities (owner/SYSTEM/Administrators).
+    """Verify that file ACL is strictly restricted to authorized identities.
 
-    On Windows, uses `icacls` to verify that no unauthorized principals (e.g. Everyone, Users) have access.
-    Returns True if ACL is verified secure, False otherwise.
+    On non-Windows platforms, verifies file mode (0600 or tighter).
+    On Windows, executes `icacls` to perform complete DACL inspection:
+    - Fails closed on command errors or execution failure.
+    - Fails closed if output cannot be parsed.
+    - Rejects any inherited permissions (ACE containing (I)).
+    - Rejects any ACE granting access to unallowlisted principals.
+    - Allows only explicitly trusted identities (Current User, SYSTEM, Administrators).
     """
-    if os.name != "nt":
-        return True
-
     resolved = file_path.resolve()
     if not resolved.exists():
         return False
+
+    if os.name != "nt":
+        try:
+            mode = resolved.stat().st_mode
+            return (mode & 0o077) == 0
+        except Exception:
+            return False
 
     import subprocess
 
@@ -99,20 +160,59 @@ def _verify_file_permissions(file_path: Path) -> bool:
         )
         return False
 
-    out = res.stdout.upper()
-    # Check for success marker
-    if "SUCCESSFULLY PROCESSED 1 FILES" not in out:
+    out = res.stdout.strip()
+    out_upper = out.upper()
+    if (
+        "SUCCESSFULLY PROCESSED 1 FILES" not in out_upper
+        or "FAILED PROCESSING 0 FILES" not in out_upper
+    ):
         return False
 
-    # Check that broad public groups are NOT granted access
-    insecure_principals = (
-        "\\EVERYONE",
-        "BUILTIN\\USERS",
-        "NT AUTHORITY\\AUTHENTICATED USERS",
-    )
-    for principal in insecure_principals:
-        if principal in out:
-            logger.warning(f"Insecure principal '{principal}' found in file ACL for '{resolved}'.")
+    trusted_principals = _get_trusted_principals()
+
+    lines = out.splitlines()
+    entries: list[tuple[str, str]] = []
+    file_path_str = str(resolved).upper()
+    file_name_str = resolved.name.upper()
+
+    for i, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line or "SUCCESSFULLY PROCESSED" in line.upper():
+            continue
+        if i == 0:
+            line_up = line.upper()
+            if line_up.startswith(file_path_str):
+                line = line[len(file_path_str) :].strip()
+            elif line_up.startswith(file_name_str):
+                line = line[len(file_name_str) :].strip()
+
+        if ":" not in line:
+            continue
+
+        p, _, perms = line.partition(":")
+        principal = p.strip()
+        permissions = perms.strip()
+        if not principal or not permissions:
+            return False
+        entries.append((principal, permissions))
+
+    if not entries:
+        return False
+
+    for princ, perms in entries:
+        # 1. Reject inherited permissions
+        if "(I)" in perms.upper() or perms.upper().startswith("I"):
+            logger.warning(
+                f"Unexpected inherited permissions '{perms}' for principal '{princ}' on '{resolved}'."
+            )
+            return False
+
+        # 2. Reject unallowlisted or unknown principals
+        norm_p = princ.upper().lstrip("*")
+        if norm_p not in trusted_principals and norm_p.rstrip("\\") not in trusted_principals:
+            logger.warning(
+                f"Unauthorized security principal '{princ}' found in ACL for '{resolved}'."
+            )
             return False
 
     return True
@@ -373,6 +473,22 @@ class ToolProposal:
         mac = hmac.new(signing_key, canonical_bytes, hashlib.sha256).hexdigest()
         return f"v1:{mac}"
 
+    def request_approval(self) -> None:
+        """Transition proposal from PROPOSED or CREATED to PENDING_APPROVAL."""
+        with getattr(self, "_lock", threading.RLock()):
+            if self.status in (
+                ProposalStatus.REJECTED,
+                ProposalStatus.CANCELLED,
+                ProposalStatus.EXPIRED,
+                ProposalStatus.EXECUTING,
+                ProposalStatus.EXECUTED,
+                ProposalStatus.FAILED,
+            ):
+                raise ValueError(
+                    f"Cannot request approval for proposal in terminal status '{self.status.value}'"
+                )
+            self.status = ProposalStatus.PENDING_APPROVAL
+
     def approve(
         self, key: bytes | str | None = None, expires_in_seconds: float | None = None
     ) -> None:
@@ -387,7 +503,7 @@ class ToolProposal:
                 ProposalStatus.FAILED,
             ):
                 raise ValueError(
-                    f"Cannot approve proposal in terminal status '{self.status.value}'"
+                    f"Cannot approve proposal in terminal status '{self.status.value}'; already {self.status.value}"
                 )
             if self.status == ProposalStatus.APPROVED:
                 raise ValueError(
@@ -416,14 +532,14 @@ class ToolProposal:
         """Deny authorization for the proposal."""
         with getattr(self, "_lock", threading.RLock()):
             if self.status in (
+                ProposalStatus.EXECUTING,
                 ProposalStatus.EXECUTED,
                 ProposalStatus.FAILED,
                 ProposalStatus.CANCELLED,
                 ProposalStatus.EXPIRED,
+                ProposalStatus.REJECTED,
             ):
                 raise ValueError(f"Cannot reject proposal in terminal status '{self.status.value}'")
-            if self.status == ProposalStatus.REJECTED:
-                return
             self.status = ProposalStatus.REJECTED
             self.error = reason
             self.approved_signature = None
@@ -432,14 +548,14 @@ class ToolProposal:
         """Mark proposal as expired due to timeout."""
         with getattr(self, "_lock", threading.RLock()):
             if self.status in (
+                ProposalStatus.EXECUTING,
                 ProposalStatus.EXECUTED,
                 ProposalStatus.FAILED,
                 ProposalStatus.CANCELLED,
                 ProposalStatus.REJECTED,
+                ProposalStatus.EXPIRED,
             ):
                 raise ValueError(f"Cannot expire proposal in terminal status '{self.status.value}'")
-            if self.status == ProposalStatus.EXPIRED:
-                return
             self.status = ProposalStatus.EXPIRED
             self.error = reason
             self.approved_signature = None
@@ -448,14 +564,14 @@ class ToolProposal:
         """Cancel the in-flight proposal."""
         with getattr(self, "_lock", threading.RLock()):
             if self.status in (
+                ProposalStatus.EXECUTING,
                 ProposalStatus.EXECUTED,
                 ProposalStatus.FAILED,
                 ProposalStatus.EXPIRED,
                 ProposalStatus.REJECTED,
+                ProposalStatus.CANCELLED,
             ):
                 raise ValueError(f"Cannot cancel proposal in terminal status '{self.status.value}'")
-            if self.status == ProposalStatus.CANCELLED:
-                return
             self.status = ProposalStatus.CANCELLED
             self.error = reason
             self.approved_signature = None
@@ -506,10 +622,12 @@ class ToolProposal:
     def consume_for_execution(self, key: bytes | str | None = None) -> bool:
         """Atomically verify and consume the proposal authorization for single execution.
 
-        Transitions state from APPROVED to EXECUTING.
+        Transitions state strictly from APPROVED to EXECUTING.
         Returns False if not validly approved, already consumed, expired, or tampered.
         """
         with getattr(self, "_lock", threading.RLock()):
+            if self.status != ProposalStatus.APPROVED:
+                return False
             if getattr(self, "_consumed", False):
                 return False
             if not self.is_valid_approval(key=key):
@@ -519,15 +637,11 @@ class ToolProposal:
             return True
 
     def mark_executed(self, result: Any) -> None:
-        """Record successful execution result."""
+        """Record successful execution result. Allowed ONLY from EXECUTING state."""
         with getattr(self, "_lock", threading.RLock()):
-            if self.status not in (
-                ProposalStatus.EXECUTING,
-                ProposalStatus.APPROVED,
-                ProposalStatus.PROPOSED,
-            ):
+            if self.status != ProposalStatus.EXECUTING:
                 raise ValueError(
-                    f"Cannot mark executed from terminal or invalid status '{self.status.value}'"
+                    f"Cannot mark executed from non-executing status '{self.status.value}'. Must be in EXECUTING state."
                 )
             self.status = ProposalStatus.EXECUTED
             self.result = result
@@ -538,12 +652,11 @@ class ToolProposal:
         with getattr(self, "_lock", threading.RLock()):
             if self.status == ProposalStatus.EXECUTED:
                 raise ValueError("Cannot mark an already executed proposal as failed")
-            if self.status == ProposalStatus.FAILED:
-                return
             if self.status in (
                 ProposalStatus.CANCELLED,
                 ProposalStatus.REJECTED,
                 ProposalStatus.EXPIRED,
+                ProposalStatus.FAILED,
             ):
                 raise ValueError(
                     f"Cannot mark proposal as failed from terminal status '{self.status.value}'"

@@ -545,6 +545,7 @@ class AgentExecutor:
                     rationale=step.description or rationale,
                 )
             step.tool_proposal_id = proposal.proposal_id
+            step._pending_proposal = proposal
 
             if self.event_bus:
                 self.event_bus.publish(
@@ -561,47 +562,68 @@ class AgentExecutor:
                     )
                 )
 
-            # Security Approval Check:
-            # - CRITICAL operations must NEVER bypass explicit user approval, regardless of auto_approve or autonomous mode.
-            # - HIGH risk and browser-sensitive operations must NEVER bypass approval, regardless of auto_approve or autonomous mode.
-            # - Tool metadata declaring requires_approval=True must be respected and cannot be bypassed by auto_approve or low-risk auto-approval.
-            # - In autonomous mode, bounded medium/low-risk non-sensitive operations (e.g. file writing in authorized dirs) proceed autonomously.
+            # Security Approval Check (DEFECT SEC-01):
+            # Conditions that MANDATORILY require user confirmation:
+            # 1. Risk level is CRITICAL
+            # 2. Risk level is HIGH
+            # 3. Tool metadata explicitly declares requires_approval=True
+            # 4. Decision Gateway explicitly requires approval (dec_req_approval=True)
+            # 5. Browser sensitive or payment/submission operations (_browser_sensitive=True)
+            # Neither auto_approve nor autonomous/aggressive mode may override conditions 1-5.
             is_critical = risk == RiskLevel.CRITICAL
             is_high = risk == RiskLevel.HIGH
             is_browser_sensitive = bool(proposal_args.get("_browser_sensitive"))
-            explicit_tool_requires_approval = bool(
+            tool_declares_approval = bool(
                 tool_def and getattr(tool_def, "requires_approval", False)
             )
-            is_autonomous = (
-                getattr(self.settings, "agent_mode", "balanced") == "autonomous"
-                or getattr(context, "agent_mode", "balanced") == "autonomous"
-            )
+            gateway_requires_approval = bool(dec_req_approval)
 
-            # 1. Mandatory security approval tiers: CRITICAL, HIGH, or browser-sensitive
-            # These can NEVER be bypassed by auto_approve OR autonomous mode
-            if is_critical or is_high or is_browser_sensitive:
-                needs_user_confirmation = True
-            # 2. Tool metadata declaring requires_approval:
-            # auto_approve and low-risk auto-approval cannot bypass explicit requires_approval.
-            # Only autonomous mode can execute bounded non-high/non-critical tools.
-            elif explicit_tool_requires_approval:
-                needs_user_confirmation = not is_autonomous
-            # 3. Autonomous mode or context auto_approve allows bounded non-critical operations
-            elif is_autonomous or getattr(context, "auto_approve", False):
-                needs_user_confirmation = False
-            # 4. Central Decision Gateway requirement or risk-based policy
-            elif req_approval or not self.settings.agent_auto_approve_low_risk:
+            approval_reason = None
+            if is_critical:
+                approval_reason = "CRITICAL risk operation requires mandatory user approval"
+            elif is_high:
+                approval_reason = "HIGH risk operation requires mandatory user approval"
+            elif is_browser_sensitive:
+                approval_reason = (
+                    "Browser sensitive/submission operation requires mandatory user approval"
+                )
+            elif tool_declares_approval:
+                approval_reason = (
+                    f"Tool '{step.tool_name}' metadata explicitly declares requires_approval=True"
+                )
+            elif gateway_requires_approval:
+                approval_reason = f"Decision Gateway explicitly required approval: {rationale}"
+
+            if approval_reason is not None:
                 needs_user_confirmation = True
             else:
-                needs_user_confirmation = False
+                active_mode = getattr(context, "agent_mode", None) or getattr(
+                    self.settings, "agent_mode", "balanced"
+                )
+                if active_mode == "aggressive":
+                    active_mode = "autonomous"
+
+                if active_mode == "autonomous" or getattr(context, "auto_approve", False):
+                    needs_user_confirmation = False
+                elif req_approval or not self.settings.agent_auto_approve_low_risk:
+                    needs_user_confirmation = True
+                else:
+                    needs_user_confirmation = False
 
             if needs_user_confirmation and not proposal.is_valid_approval():
-                proposal.status = ProposalStatus.PENDING_APPROVAL
+                proposal.request_approval()
                 step.status = StepStatus.WAITING_APPROVAL
                 step._pending_proposal = proposal  # type: ignore[attr-defined]
 
                 # Transition to WAITING_FOR_APPROVAL
-                if self.state_machine.current_state != AgentState.WAITING_FOR_APPROVAL:
+                if (
+                    self.state_machine.current_state
+                    in (
+                        AgentState.PLAN_READY,
+                        AgentState.EXECUTING,
+                    )
+                    and self.state_machine.current_state != AgentState.WAITING_FOR_APPROVAL
+                ):
                     self.state_machine.transition_to(
                         AgentState.WAITING_FOR_APPROVAL,
                         reason=f"Tool '{step.tool_name}' requires approval",
@@ -765,6 +787,44 @@ class AgentExecutor:
                             )
                         )
                     return "replan_needed"
+            else:
+                # Automatic execution path: strictly transition PROPOSED -> APPROVED -> EXECUTING
+                if proposal.status != ProposalStatus.EXECUTING:
+                    if proposal.status not in (ProposalStatus.APPROVED, ProposalStatus.EXECUTING):
+                        if proposal.status in (
+                            ProposalStatus.REJECTED,
+                            ProposalStatus.CANCELLED,
+                            ProposalStatus.EXPIRED,
+                            ProposalStatus.EXECUTED,
+                            ProposalStatus.FAILED,
+                        ):
+                            logger.error(
+                                f"Cannot execute proposal in terminal status '{proposal.status.value}'"
+                            )
+                            step.status = StepStatus.FAILED
+                            step.error = f"Proposal is in terminal status: {proposal.status.value}"
+                            return "replan_needed"
+                        try:
+                            proposal.approve()
+                        except ValueError as v_err:
+                            logger.error(f"Failed to auto-approve proposal: {v_err}")
+                            step.status = StepStatus.FAILED
+                            step.error = str(v_err)
+                            return "replan_needed"
+                    if not proposal.consume_for_execution():
+                        proposal.mark_failed(
+                            "Automatic execution authorization could not be consumed"
+                        )
+                        step.status = StepStatus.FAILED
+                        step.error = "Automatic execution authorization could not be consumed"
+                        if self.event_bus:
+                            self.event_bus.publish(
+                                AgentEvent(
+                                    event_type=AgentEventType.STEP_FAILED,
+                                    payload={"step_id": step.step_id, "error": step.error},
+                                )
+                            )
+                        return "replan_needed"
 
             # Execute tool safely via registry, injecting proposal_id for permission verification
             exec_params = dict(step.parameters)
@@ -779,10 +839,6 @@ class AgentExecutor:
                     ProposalStatus.APPROVED,
                     ProposalStatus.EXECUTING,
                 )
-
-            # Transition proposal to EXECUTING during dispatch
-            if proposal.status != ProposalStatus.EXECUTING:
-                proposal.status = ProposalStatus.EXECUTING
 
             try:
                 tool_res = self.tool_registry.execute_tool(
@@ -1389,6 +1445,18 @@ class AgentExecutor:
 
         step.status = StepStatus.COMPLETED
         return "success"
+
+    def _execute_plan_step(
+        self,
+        step: PlanStep,
+        context: ExecutionContext,
+        wait_for_approval: bool = False,
+        plan: Plan | None = None,
+    ) -> str:
+        """Execute a single plan step with fallback container for standalone execution testing."""
+        if plan is None:
+            plan = Plan(goal="Single step execution", steps=[step])
+        return self._execute_single_step(step, plan, context, wait_for_approval=wait_for_approval)
 
     def _verify_postcondition(
         self,

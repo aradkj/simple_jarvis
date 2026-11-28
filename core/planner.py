@@ -736,25 +736,58 @@ class AgentPlanner:
         parsed_steps: list[PlanStep] = []
         step_id_map: dict[Any, str] = {}
 
-        # 1. First pass: establish step identity and index mapping, and detect duplicate IDs
-        seen_step_identifiers: set[Any] = set()
+        def _normalize_step_identifier(raw: Any) -> str:
+            s = str(raw).strip()
+            # Canonicalize references like "Step 1 completed", "Step 1 done", "step_1", "#1", 1
+            m = re.match(
+                r"^(?:step[_\s]*|#)?(\d+)(?:\s+(?:completed|done|finished|executed))?$",
+                s,
+                re.IGNORECASE,
+            )
+            if m:
+                return m.group(1)
+            s_lower = s.lower()
+            if s_lower.startswith("step_") or s_lower.startswith("step "):
+                s = s[5:].strip()
+            elif s.startswith("#"):
+                s = s[1:].strip()
+            return s
+
+        # 1. First pass: establish step identity and index mapping, and detect duplicate IDs and collisions
+        seen_canonical_ids: set[str] = set()
         raw_step_entries: list[dict[str, Any]] = []
 
         for idx, s_data in enumerate(reasoning_steps):
-            raw_id = s_data.get("step_id") or s_data.get("id") or s_data.get("step") or (idx + 1)
-            if raw_id in seen_step_identifiers:
+            raw_id = s_data.get("step_id") or s_data.get("id") or s_data.get("step")
+            if raw_id is None:
+                raw_id = idx + 1
+
+            norm_id = _normalize_step_identifier(raw_id)
+            if not norm_id:
                 raise PlanValidationError(
-                    f"Duplicate step identifier '{raw_id}' detected in reasoning plan."
+                    f"Invalid empty step identifier in reasoning step at index {idx}."
                 )
-            seen_step_identifiers.add(raw_id)
+
+            if norm_id in seen_canonical_ids:
+                raise PlanValidationError(
+                    f"Duplicate step identifier collision '{raw_id}' (normalized: '{norm_id}') detected in reasoning plan."
+                )
+            seen_canonical_ids.add(norm_id)
+
             new_uuid = str(uuid.uuid4())
-            step_id_map[raw_id] = new_uuid
+            step_id_map[norm_id] = new_uuid
             step_id_map[str(raw_id)] = new_uuid
-            step_id_map[f"step_{idx + 1}"] = new_uuid
+            step_id_map[raw_id] = new_uuid
+            step_id_map[f"step_{norm_id}"] = new_uuid
             step_id_map[f"step_{raw_id}"] = new_uuid
+            if norm_id.isdigit():
+                step_id_map[int(norm_id)] = new_uuid
+            step_id_map[f"step_index_{idx + 1}"] = new_uuid
+
             raw_step_entries.append(
                 {
                     "raw_id": raw_id,
+                    "norm_id": norm_id,
                     "uuid": new_uuid,
                     "data": s_data,
                     "idx": idx,
@@ -819,74 +852,82 @@ class AgentPlanner:
             stype = StepType.TOOL_CALL if target_tool else StepType.THOUGHT
             params = dict(s_data.get("parameters") or {})
 
-            # Real prerequisite resolution: support ID references, multiple prereqs, and non-sequential dependencies
+            # Prerequisite resolution: support ID references, multiple prereqs, and non-sequential dependencies
             deps: list[str] = []
             prereqs = s_data.get("prerequisites", [])
             if isinstance(prereqs, (str, int)):
                 prereqs = [prereqs]
 
             for req in prereqs:
-                if not req:
+                if req is None or req == "":
                     continue
-                # 1. Direct match in step_id_map (integer, string, step_X)
+
+                norm_req = _normalize_step_identifier(req)
                 resolved_dep = None
-                if req in step_id_map:
+
+                # 1. Direct match in step_id_map
+                if norm_req in step_id_map:
+                    resolved_dep = step_id_map[norm_req]
+                elif req in step_id_map:
                     resolved_dep = step_id_map[req]
                 elif str(req) in step_id_map:
                     resolved_dep = step_id_map[str(req)]
                 elif str(req).lower().replace(" ", "_") in step_id_map:
                     resolved_dep = step_id_map[str(req).lower().replace(" ", "_")]
-                elif isinstance(req, int):
-                    # Explicit integer step reference not found in step_id_map
-                    raise PlanValidationError(
-                        f"Unknown prerequisite reference '{req}' in step '{step_idx}'."
-                    )
-                else:
-                    # Check if req mentions a step number (e.g. "step 1", "step_1", "#1")
-                    match = re.search(r"\b(?:step|#)\s*(\d+)\b", str(req), re.IGNORECASE)
-                    if match:
-                        n = int(match.group(1))
-                        if n in step_id_map:
-                            resolved_dep = step_id_map[n]
-                        elif str(n) in step_id_map:
-                            resolved_dep = step_id_map[str(n)]
-                        else:
-                            raise PlanValidationError(
-                                f"Unknown prerequisite reference '{req}' in step '{step_idx}'."
-                            )
 
-                if resolved_dep:
+                if resolved_dep is not None:
                     if resolved_dep == new_id:
                         raise PlanValidationError(
                             f"Step '{step_idx}' cannot declare itself as a prerequisite (self-dependency)."
                         )
                     if resolved_dep not in deps:
                         deps.append(resolved_dep)
-                else:
-                    # If prerequisite is a natural language condition (not referring to a specific step ID),
-                    # check if it matches an earlier step's action or description, or fall back safely to preceding step
-                    matched_earlier = False
-                    req_str = str(req).lower()
-                    for earlier in raw_step_entries[:idx]:
-                        e_desc = str(earlier["data"].get("description", "")).lower()
-                        e_action = str(earlier["data"].get("action", "")).lower()
-                        if req_str in e_desc or req_str in e_action or e_action in req_str:
-                            e_uuid = earlier["uuid"]
-                            if e_uuid not in deps:
-                                deps.append(e_uuid)
-                            matched_earlier = True
-                            break
+                    continue
 
-                    if not matched_earlier:
-                        if isinstance(req, int) or (isinstance(req, str) and req.isdigit()):
-                            raise PlanValidationError(
-                                f"Unknown prerequisite reference '{req}' in step '{step_idx}'."
+                # 2. Unknown numeric reference fails closed
+                if norm_req.isdigit() or isinstance(req, int):
+                    raise PlanValidationError(
+                        f"Unknown numeric prerequisite reference / Unknown prerequisite reference '{req}' in step '{step_idx}'."
+                    )
+
+                # 3. Natural language prerequisite resolution (unambiguous match only)
+                req_str = str(req).lower().strip()
+                matching_earlier = []
+                for earlier in raw_step_entries[:idx]:
+                    e_desc = str(earlier["data"].get("description", "")).lower()
+                    e_action = str(earlier["data"].get("action", "")).lower()
+                    if (
+                        (e_action and req_str == e_action)
+                        or (e_desc and req_str == e_desc)
+                        or (
+                            len(req_str) >= 4
+                            and (
+                                (e_desc and req_str in e_desc)
+                                or (e_action and req_str in e_action)
+                                or (e_action and e_action in req_str)
                             )
-                        # Natural language prerequisite: bind to immediately preceding step if available
-                        if idx > 0 and parsed_steps:
-                            prev_id = parsed_steps[idx - 1].step_id
-                            if prev_id not in deps:
-                                deps.append(prev_id)
+                        )
+                    ):
+                        matching_earlier.append(earlier)
+
+                if len(matching_earlier) == 1:
+                    e_uuid = matching_earlier[0]["uuid"]
+                    if e_uuid == new_id:
+                        raise PlanValidationError(
+                            f"Step '{step_idx}' cannot declare itself as a prerequisite (self-dependency)."
+                        )
+                    if e_uuid not in deps:
+                        deps.append(e_uuid)
+                elif len(matching_earlier) > 1:
+                    matched_ids = [m["raw_id"] for m in matching_earlier]
+                    raise PlanValidationError(
+                        f"Ambiguous natural-language prerequisite reference '{req}' in step '{step_idx}' matches multiple earlier steps: {matched_ids}."
+                    )
+                else:
+                    # Unknown textual prerequisite: NEVER silently attach to preceding step
+                    raise PlanValidationError(
+                        f"Unknown textual prerequisite reference '{req}' in step '{step_idx}' cannot be resolved to any preceding step."
+                    )
 
             step = PlanStep(
                 step_id=new_id,

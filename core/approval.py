@@ -213,7 +213,7 @@ class ApprovalManager:
         initial_sig = proposal.compute_signature()
 
         with self._lock:
-            proposal.status = ProposalStatus.PENDING_APPROVAL
+            proposal.request_approval()
             self._pending_proposals[proposal_id] = proposal
             self._decision_events[proposal_id] = event
             self._initial_signatures[proposal_id] = initial_sig

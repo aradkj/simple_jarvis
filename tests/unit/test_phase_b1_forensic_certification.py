@@ -167,6 +167,7 @@ def test_proposal_replay_prevention_on_terminal_states():
         requires_approval=True,
     )
     proposal.approve()
+    assert proposal.consume_for_execution() is True
     proposal.mark_executed(result={"ok": True})
     assert proposal.status == ProposalStatus.EXECUTED
     assert not proposal.is_valid_approval(), "Executed proposal must not be valid for re-execution"

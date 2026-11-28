@@ -141,6 +141,10 @@ class StrictDefaultDenyPermissionManager(BasePermissionManager):
         """Allow an entire permission category."""
         self._allowed_categories.add(category)
 
+    def grant_category(self, category: PermissionCategory) -> None:
+        """Allow an entire permission category (alias for grant)."""
+        self.grant(category)
+
     def revoke(self, category: PermissionCategory) -> None:
         """Revoke permission for a category."""
         self._allowed_categories.discard(category)

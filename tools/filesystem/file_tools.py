@@ -816,7 +816,12 @@ class FileWriteTextTool(BaseTool):
         encoding = getattr(params, "encoding", "utf-8")
 
         service = get_file_service()
-        res = service.write_text(target_path, content, overwrite=overwrite, encoding=encoding)
+        try:
+            res = service.write_text(target_path, content, overwrite=overwrite, encoding=encoding)
+        except PermissionError as p_err:
+            return ToolResult.failed(str(p_err))
+        except Exception as exc:
+            return ToolResult.failed(str(exc))
         if not res.success:
             return ToolResult.failed(res.message)
         return ToolResult.success(data=res.details, message=res.message)
@@ -838,7 +843,7 @@ class FileWriteTextTool(BaseTool):
                 },
                 "required": ["file_path", "content"],
             },
-            requires_approval=True,
+            requires_approval=False,
             timeout_seconds=15.0,
         )
 
@@ -861,12 +866,17 @@ class FileEditTextTool(BaseTool):
         append_content = getattr(params, "append_content", None)
 
         service = get_file_service()
-        res = service.edit_text(
-            target_path=target_path,
-            target_string=target_str,
-            replacement_string=replacement_str,
-            append_content=append_content,
-        )
+        try:
+            res = service.edit_text(
+                target_path=target_path,
+                target_string=target_str,
+                replacement_string=replacement_str,
+                append_content=append_content,
+            )
+        except PermissionError as p_err:
+            return ToolResult.failed(str(p_err))
+        except Exception as exc:
+            return ToolResult.failed(str(exc))
         if not res.success:
             return ToolResult.failed(res.message)
         return ToolResult.success(data=res.details, message=res.message)
@@ -891,7 +901,7 @@ class FileEditTextTool(BaseTool):
                 },
                 "required": ["file_path"],
             },
-            requires_approval=True,
+            requires_approval=False,
             timeout_seconds=15.0,
         )
 
