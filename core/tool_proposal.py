@@ -63,7 +63,9 @@ def _get_trusted_principals() -> set[str]:
         try:
             import subprocess
 
-            res = subprocess.run(["whoami", "/user"], capture_output=True, text=True, check=False)
+            res = subprocess.run(
+                ["whoami", "/user"], capture_output=True, text=True, check=False, timeout=10
+            )
             if res.returncode == 0:
                 match = re.search(r"(S-1-5-[0-9-]+)", res.stdout)
                 if match:
@@ -116,7 +118,11 @@ def _restrict_file_permissions(file_path: Path) -> bool:
             "/grant:r",
             "*S-1-5-32-544:(F)",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
+        except Exception as exc:
+            logger.warning(f"icacls restriction failed to execute: {exc}")
+            return False
         if res.returncode != 0:
             logger.warning(
                 f"icacls restriction failed with code {res.returncode}: {res.stderr or res.stdout}"
@@ -153,7 +159,11 @@ def _verify_file_permissions(file_path: Path) -> bool:
     import subprocess
 
     cmd = ["icacls", str(resolved)]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
+    except Exception as exc:
+        logger.warning(f"icacls verification failed to execute: {exc}")
+        return False
     if res.returncode != 0:
         logger.warning(
             f"icacls verification failed with code {res.returncode}: {res.stderr or res.stdout}"

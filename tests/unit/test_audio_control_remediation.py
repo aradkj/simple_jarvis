@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
 
+from ai.base import AIProviderError, BaseAIProvider
+from config import Settings
 from core.agent import JARVISAgent
 from core.execution_context import ExecutionContext
 from core.permissions import PermissionCategory, PermissionRequest
 from core.planner import AgentPlanner
+from memory.database import SQLiteMemoryStore
+from memory.manager import MemoryManager
 from tools.base import ToolExecutionStatus
 from tools.windows.audio_tools import (
     AudioMuteInput,
@@ -119,9 +124,10 @@ def test_audio_com_per_thread_initialization() -> None:
         except Exception as exc:
             result_container.append(exc)
 
-    t = threading.Thread(target=worker_target)
+    t = threading.Thread(target=worker_target, daemon=True)
     t.start()
-    t.join()
+    t.join(timeout=10.0)
+    assert not t.is_alive(), "COM audio worker thread timed out"
 
     assert len(result_container) == 1
     res = result_container[0]
@@ -235,69 +241,107 @@ def test_audio_persian_and_english_intent_mapping() -> None:
             )
 
 
-def test_audio_tools_registration_and_discovery() -> None:
+def _create_isolated_audio_test_agent(tmp_path: Path) -> JARVISAgent:
+    """Create a JARVISAgent isolated from live network calls, SAPI COM, and shared DB files."""
+    data_dir = tmp_path / "data"
+    logs_dir = tmp_path / "logs"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    settings = Settings(
+        app_env="testing",
+        data_dir=data_dir,
+        logs_dir=logs_dir,
+        voice_enabled=False,
+        gemini_api_key=None,
+    )
+    memory_store = SQLiteMemoryStore(db_path=data_dir / "test_jarvis.db")
+    memory_store.initialize()
+    memory_manager = MemoryManager(settings=settings)
+
+    mock_ai = MagicMock(spec=BaseAIProvider)
+    mock_ai.is_ready.return_value = False
+    mock_ai.provider_id = "mock-offline"
+    mock_ai.provider_name = "mock-offline"
+    mock_ai.default_model = "mock-model"
+    mock_ai.generate_text.side_effect = AIProviderError("Offline test stub")
+
+    return JARVISAgent(
+        settings=settings,
+        ai_provider=mock_ai,
+        memory_store=memory_store,
+        memory_manager=memory_manager,
+    )
+
+
+def test_audio_tools_registration_and_discovery(tmp_path: Path) -> None:
     """Agent tool registry registers all audio tools and permission manager grants them."""
-    agent = JARVISAgent()
+    agent = _create_isolated_audio_test_agent(tmp_path)
+    try:
+        # Discoverability
+        assert agent.tool_registry.get("windows_audio_set_mute") is not None
+        assert agent.tool_registry.get("windows_audio_set_volume") is not None
+        assert agent.tool_registry.get("windows_audio_get_status") is not None
 
-    # Discoverability
-    assert agent.tool_registry.get("windows_audio_set_mute") is not None
-    assert agent.tool_registry.get("windows_audio_set_volume") is not None
-    assert agent.tool_registry.get("windows_audio_get_status") is not None
-
-    # Permission evaluation
-    req = PermissionRequest(
-        tool_name="windows_audio_set_mute",
-        category=PermissionCategory.WINDOWS_AUDIO_CONTROL,
-        action_summary="Mute master audio",
-        parameters={"mute": True},
-    )
-    perm = agent.permission_manager.evaluate(req)
-    assert perm.decision.value == "granted"
-
-
-def test_agent_false_success_prevention_on_tool_failure() -> None:
-    """If the audio tool fails, agent execution must report failure and NEVER claim success."""
-    agent = JARVISAgent()
-    mute_tool = agent.tool_registry.get("windows_audio_set_mute")
-
-    # Mock service to simulate endpoint failure
-    mock_svc = MagicMock()
-    mock_svc.set_mute.return_value = AudioOperationResult(
-        volume_percent=60.0,
-        is_muted=False,
-        success=False,
-        operation="mute",
-        requested_value=True,
-        actual_value=False,
-        verified=False,
-        error_code="ENDPOINT_UNAVAILABLE",
-        error_message="Audio output endpoint was disconnected",
-    )
-    mute_tool.service = mock_svc
-
-    outcome = agent.process_agent_task("صدای لپتاپ رو قطع کن")
-    reply = outcome.final_response
-
-    # Must NOT claim audio was muted
-    assert "قطع شد" not in reply, f"False success claim detected: {reply}"
-    assert "با موفقیت" not in reply, f"False success claim detected: {reply}"
-    # Must truthfully state inability to complete
-    assert any(
-        err_indicator in reply.lower()
-        for err_indicator in (
-            "نتوانستم",
-            "انجام نشد",
-            "خطا",
-            "unable",
-            "failed",
-            "could not",
-            "difficulty",
-            "abort",
-            "issue",
-            "remains active",
-            "sorry",
+        # Permission evaluation
+        req = PermissionRequest(
+            tool_name="windows_audio_set_mute",
+            category=PermissionCategory.WINDOWS_AUDIO_CONTROL,
+            action_summary="Mute master audio",
+            parameters={"mute": True},
         )
-    ), f"Expected truthful failure report but got: {reply}"
+        perm = agent.permission_manager.evaluate(req)
+        assert perm.decision.value == "granted"
+    finally:
+        agent.shutdown()
+
+
+def test_agent_false_success_prevention_on_tool_failure(tmp_path: Path) -> None:
+    """If the audio tool fails, agent execution must report failure and NEVER claim success."""
+    agent = _create_isolated_audio_test_agent(tmp_path)
+    try:
+        mute_tool = agent.tool_registry.get("windows_audio_set_mute")
+
+        # Mock service to simulate endpoint failure
+        mock_svc = MagicMock()
+        mock_svc.set_mute.return_value = AudioOperationResult(
+            volume_percent=60.0,
+            is_muted=False,
+            success=False,
+            operation="mute",
+            requested_value=True,
+            actual_value=False,
+            verified=False,
+            error_code="ENDPOINT_UNAVAILABLE",
+            error_message="Audio output endpoint was disconnected",
+        )
+        mute_tool.service = mock_svc
+
+        outcome = agent.process_agent_task("صدای لپتاپ رو قطع کن")
+        reply = outcome.final_response
+
+        # Must NOT claim audio was muted
+        assert "قطع شد" not in reply, f"False success claim detected: {reply}"
+        assert "با موفقیت" not in reply, f"False success claim detected: {reply}"
+        # Must truthfully state inability to complete
+        assert any(
+            err_indicator in reply.lower()
+            for err_indicator in (
+                "نتوانستم",
+                "انجام نشد",
+                "خطا",
+                "unable",
+                "failed",
+                "could not",
+                "difficulty",
+                "abort",
+                "issue",
+                "remains active",
+                "sorry",
+            )
+        ), f"Expected truthful failure report but got: {reply}"
+    finally:
+        agent.shutdown()
 
 
 def test_com_lifecycle_s_ok_and_s_false_cleanup() -> None:

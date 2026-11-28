@@ -593,7 +593,9 @@ def test_approval_manager_session_mismatch_and_single_use() -> None:
 
     t = threading.Thread(target=wait_worker)
     t.start()
-    time.sleep(0.05)
+    deadline = time.monotonic() + 2.0
+    while prop.proposal_id not in mgr._pending_proposals and time.monotonic() < deadline:
+        time.sleep(0.01)
 
     # 1. Reject session mismatch
     wrong_session_res = mgr.submit_decision(

@@ -1024,9 +1024,13 @@ class WindowsControlService:
                 except Exception as e:
                     err[0] = e
 
-            worker_thread = threading.Thread(target=clean_thread_worker, name="JarvisCOMWorker")
+            worker_thread = threading.Thread(
+                target=clean_thread_worker, name="JarvisCOMWorker", daemon=True
+            )
             worker_thread.start()
-            worker_thread.join()
+            worker_thread.join(timeout=15.0)
+            if worker_thread.is_alive():
+                raise AudioEndpointError("Windows Core Audio COM worker timed out.") from None
 
             if err[0] is not None:
                 raise err[0] from None

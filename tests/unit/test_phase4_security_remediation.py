@@ -1005,7 +1005,9 @@ def test_approval_manager_parameter_tampering_rejected():
 
     import time
 
-    time.sleep(0.05)
+    deadline = time.monotonic() + 2.0
+    while proposal.proposal_id not in am._pending_proposals and time.monotonic() < deadline:
+        time.sleep(0.01)
 
     # Attacker tampers with proposal arguments
     proposal.arguments["file_path"] = "secret.txt"
